@@ -13,6 +13,9 @@ import {
 import { RAFFLES, raffleOf } from "./raffles-config.js";
 
 const PAGE = 20; // compras por página
+const STATUS_PENDING = "pendiente";
+const STATUS_VERIFIED = "verificado";
+
 const formatMoney = (n) => `RD$${(n || 0).toLocaleString("es-DO")}`;
 
 // Escapa TODO texto que viene de la base de datos antes de mostrarlo.
@@ -28,6 +31,11 @@ const safeProofSrc = (v) =>
 
 // Un número de boleto válido son exactamente 5 dígitos
 const isValidTicketNumber = (n) => typeof n === "string" && /^\d{5}$/.test(n);
+
+const formatDate = (createdAt) =>
+  createdAt?.toDate
+    ? createdAt.toDate().toLocaleString("es-DO", { dateStyle: "short", timeStyle: "short" })
+    : "";
 
 // Referencia a un documento de configuración de una rifa
 const rdoc = (r, key) => doc(db, "raffle", r.docs[key]);
@@ -60,12 +68,14 @@ const winnerResult = document.getElementById("winnerResult");
 const RAFFLE_IDS = Object.keys(RAFFLES);
 const DEFAULT_ID = RAFFLE_IDS[0]; // las compras viejas (sin raffleId) son de esta rifa (Kia)
 let currentRaffleId = DEFAULT_ID;
-let currentFilter = "pendiente";
+let currentFilter = STATUS_PENDING;
 let tickets = [];       // compras cargadas en pantalla
 let lastDoc = null;     // para pedir la página siguiente
 let hasMore = false;
 let loading = false;
-let viewToken = 0;      // evita mezclar resultados al cambiar de rifa o pestaña
+let viewToken = 0;      // evita mezclar resultados de la LISTA al cambiar de rifa o pestaña
+let countToken = 0;     // token propio de los contadores (antes compartían viewToken y se descartaban)
+let searchToken = 0;    // evita que dos búsquedas de ganador se pisen
 let unsubStats = null;
 
 const visibleTickets = () => tickets.filter((t) => raffleOf(t).id === currentRaffleId);
@@ -110,7 +120,7 @@ const visibleTickets = () => tickets.filter((t) => raffleOf(t).id === currentRaf
 // =====================================================================
 // LOGIN / LOGOUT
 // =====================================================================
-loginForm.addEventListener("submit", async (e) => {
+loginForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
   loginError.hidden = true;
   loginBtn.disabled = true;
@@ -131,7 +141,7 @@ loginForm.addEventListener("submit", async (e) => {
   }
 });
 
-logoutBtn.addEventListener("click", async () => {
+logoutBtn?.addEventListener("click", async () => {
   await signOut(auth);
 });
 
@@ -147,7 +157,17 @@ onAuthStateChanged(auth, (user) => {
     loginScreen.hidden = false;
     panelScreen.hidden = true;
     if (unsubStats) { unsubStats(); unsubStats = null; }
-    tickets = [];
+
+    // Se invalida todo lo que esté en vuelo y se limpia lo que quedó en pantalla
+    viewToken++; countToken++; searchToken++;
+    tickets = []; lastDoc = null; hasMore = false; loading = false;
+    ticketsList.innerHTML = "";
+    statPending.textContent = "0";
+    statVerified.textContent = "0";
+    statTickets.textContent = "0";
+    if (winnerResult) { winnerResult.hidden = true; winnerResult.innerHTML = ""; }
+    if (winnerNumberInput) winnerNumberInput.value = "";
+    closeProofModal();
   }
 });
 
@@ -185,10 +205,13 @@ async function countForRaffle(status) {
 }
 
 async function refreshCounts() {
-  const token = viewToken;
+  const token = ++countToken;
   try {
-    const [p, v] = await Promise.all([countForRaffle("pendiente"), countForRaffle("verificado")]);
-    if (token !== viewToken) return;
+    const [p, v] = await Promise.all([
+      countForRaffle(STATUS_PENDING),
+      countForRaffle(STATUS_VERIFIED)
+    ]);
+    if (token !== countToken) return; // llegó una consulta más nueva
     statPending.textContent = p;
     statVerified.textContent = v;
   } catch (err) {
@@ -202,8 +225,8 @@ async function refreshCounts() {
 function ticketsQuery(after) {
   const c = [];
   if (currentRaffleId !== DEFAULT_ID) c.push(where("raffleId", "==", currentRaffleId));
-  if (currentFilter === "pendiente") c.push(where("status", "==", "pendiente"));
-  if (currentFilter === "verificado") c.push(where("status", "==", "verificado"));
+  if (currentFilter === STATUS_PENDING) c.push(where("status", "==", STATUS_PENDING));
+  if (currentFilter === STATUS_VERIFIED) c.push(where("status", "==", STATUS_VERIFIED));
   c.push(orderBy("createdAt", "desc"));
   if (after) c.push(startAfter(after));
   c.push(limit(PAGE));
@@ -247,14 +270,12 @@ function renderTickets() {
 
   ticketsList.innerHTML = "";
   list.forEach((t) => {
-    const isVerified = t.status === "verificado";
+    const isVerified = t.status === STATUS_VERIFIED;
     const card = document.createElement("div");
     card.className = "ticket-card";
 
     const numbersText = (Array.isArray(t.ticketNumbers) ? t.ticketNumbers : []).join(", ");
-    const dateText = t.createdAt?.toDate
-      ? t.createdAt.toDate().toLocaleString("es-DO", { dateStyle: "short", timeStyle: "short" })
-      : "";
+    const dateText = formatDate(t.createdAt);
     const safeId = escapeHtml(t.id);
 
     card.innerHTML = `
@@ -286,23 +307,33 @@ function renderTickets() {
     ticketsList.appendChild(card);
   });
 
-  ticketsList.querySelectorAll("[data-action]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const action = btn.dataset.action;
-      if (action === "reject") handleReject(btn.dataset.id);
-      else handleStatusChange(btn.dataset.id, action, btn);
-    });
-  });
-
   if (hasMore) {
     const more = document.createElement("button");
     more.className = "btn btn-ghost";
+    more.dataset.more = "1";
     more.style.cssText = "display:block;margin:16px auto;";
     more.textContent = "Cargar más";
-    more.addEventListener("click", () => { more.disabled = true; loadTickets(false); });
     ticketsList.appendChild(more);
   }
 }
+
+// Un solo listener para todos los botones de la lista (delegación de eventos).
+// Se registra una vez; sigue funcionando aunque renderTickets() reescriba el HTML.
+ticketsList?.addEventListener("click", (e) => {
+  const moreBtn = e.target.closest("[data-more]");
+  if (moreBtn) {
+    moreBtn.disabled = true;
+    loadTickets(false);
+    return;
+  }
+
+  const btn = e.target.closest("[data-action]");
+  if (!btn || !ticketsList.contains(btn)) return;
+
+  const action = btn.dataset.action;
+  if (action === "reject") handleReject(btn.dataset.id);
+  else handleStatusChange(btn.dataset.id, action, btn);
+});
 
 // =====================================================================
 // VERIFICAR / DESHACER
@@ -310,7 +341,7 @@ function renderTickets() {
 // transacción, en el documento de stats de la rifa de la compra.
 // =====================================================================
 async function handleStatusChange(ticketId, action, btn) {
-  const newStatus = action === "verify" ? "verificado" : "pendiente";
+  const newStatus = action === "verify" ? STATUS_VERIFIED : STATUS_PENDING;
   if (btn) btn.disabled = true;
 
   try {
@@ -328,7 +359,7 @@ async function handleStatusChange(ticketId, action, btn) {
       transaction.update(ticketRef, { status: newStatus });
       transaction.set(
         rdoc(r, "stats"),
-        { verifiedCount: increment(newStatus === "verificado" ? qty : -qty) },
+        { verifiedCount: increment(newStatus === STATUS_VERIFIED ? qty : -qty) },
         { merge: true }
       );
     });
@@ -336,7 +367,7 @@ async function handleStatusChange(ticketId, action, btn) {
     // Se actualiza la lista en pantalla sin volver a leer Firebase
     const t = tickets.find((x) => x.id === ticketId);
     if (t) t.status = newStatus;
-    if (currentFilter === "pendiente" || currentFilter === "verificado") {
+    if (currentFilter === STATUS_PENDING || currentFilter === STATUS_VERIFIED) {
       tickets = tickets.filter((x) => x.id !== ticketId);
     }
     renderTickets();
@@ -382,7 +413,7 @@ async function handleReject(ticketId) {
       if (numbers.length > 0) {
         transaction.set(rdoc(r, "released"), { numbers: arrayUnion(...numbers) }, { merge: true });
       }
-      if (data.status === "verificado" && Number.isInteger(data.quantity)) {
+      if (data.status === STATUS_VERIFIED && Number.isInteger(data.quantity)) {
         transaction.set(rdoc(r, "stats"), { verifiedCount: increment(-data.quantity) }, { merge: true });
       }
       if (blessedToFree.length > 0) {
@@ -417,65 +448,41 @@ function openProofModal(src) {
   proofModal.hidden = false;
 }
 function closeProofModal() {
+  if (!proofModal) return;
   proofModal.hidden = true;
   proofModalImg.src = "";
 }
-proofModalClose.addEventListener("click", closeProofModal);
-proofModalCloseBtn.addEventListener("click", closeProofModal);
+proofModalClose?.addEventListener("click", closeProofModal);
+proofModalCloseBtn?.addEventListener("click", closeProofModal);
 
 // =====================================================================
 // BUSCAR GANADOR POR NÚMERO DE BOLETO
-// Consulta solo ese número en Firebase y se queda con la compra de la
+// Consulta solo ese número en Firebase y se queda con las compras de la
 // rifa elegida (el mismo número puede existir en las dos rifas).
+// Si hay más de una compra con el mismo número, se avisa (no debería pasar).
 // =====================================================================
+
+// Devuelve { num } si es válido, o { error } con el motivo.
 function formatWinnerNumber(raw) {
-  const digits = (raw || "").replace(/\D/g, "");
-  if (!digits) return null;
-  return digits.padStart(5, "0").slice(-5);
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (!digits) return { error: "Escribe un número de boleto válido." };
+  if (digits.length > 5) return { error: "El número de boleto tiene máximo 5 dígitos." };
+  return { num: digits.padStart(5, "0") };
 }
 
 function refreshWinnerSearch() {
-  if (winnerResult && !winnerResult.hidden && winnerNumberInput.value.trim() !== "") {
+  if (winnerResult && !winnerResult.hidden && winnerNumberInput?.value.trim() !== "") {
     searchWinner();
   }
 }
 
-async function searchWinner() {
-  const num = formatWinnerNumber(winnerNumberInput.value);
-  const raffle = RAFFLES[currentRaffleId];
-  winnerResult.hidden = false;
-
-  if (!num) {
-    winnerResult.innerHTML = `<p class="winner-empty">Escribe un número de boleto válido.</p>`;
-    return;
-  }
-
-  winnerResult.innerHTML = `<p class="winner-empty">Buscando...</p>`;
-  let match = null;
-  try {
-    const snap = await getDocs(query(collection(db, "tickets"), where("ticketNumbers", "array-contains", num)));
-    match = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
-      .find((t) => raffleOf(t).id === currentRaffleId) || null;
-  } catch (err) {
-    console.error(err);
-    winnerResult.innerHTML = `<p class="winner-empty">No se pudo buscar. Intenta de nuevo.</p>`;
-    return;
-  }
-
-  if (!match) {
-    winnerResult.innerHTML = `<p class="winner-empty">El número <strong>${num}</strong> no fue vendido a nadie en la rifa «${escapeHtml(raffle.name)}».</p>`;
-    return;
-  }
-
-  const isVerified = match.status === "verificado";
-  const dateText = match.createdAt?.toDate
-    ? match.createdAt.toDate().toLocaleString("es-DO", { dateStyle: "short", timeStyle: "short" })
-    : "";
-
-  winnerResult.innerHTML = `
+function winnerCardHtml(num, match, raffle) {
+  const isVerified = match.status === STATUS_VERIFIED;
+  const dateText = formatDate(match.createdAt);
+  return `
     <div class="winner-card">
       <div class="winner-card-header">
-        <span class="winner-number">${num}</span>
+        <span class="winner-number">${escapeHtml(num)}</span>
         <span class="ticket-status ${isVerified ? "verificado" : "pendiente"}">${isVerified ? "Verificado" : "Pendiente"}</span>
       </div>
       <div class="winner-info">
@@ -488,8 +495,51 @@ async function searchWinner() {
   `;
 }
 
-winnerSearchBtn.addEventListener("click", searchWinner);
-winnerNumberInput.addEventListener("keydown", (e) => {
+async function searchWinner() {
+  if (!winnerResult || !winnerNumberInput) return;
+
+  const token = ++searchToken;
+  const { num, error } = formatWinnerNumber(winnerNumberInput.value);
+  const raffle = RAFFLES[currentRaffleId];
+  winnerResult.hidden = false;
+
+  if (error) {
+    winnerResult.innerHTML = `<p class="winner-empty">${escapeHtml(error)}</p>`;
+    return;
+  }
+
+  winnerResult.innerHTML = `<p class="winner-empty">Buscando...</p>`;
+  let matches = [];
+  try {
+    const snap = await getDocs(query(collection(db, "tickets"), where("ticketNumbers", "array-contains", num)));
+    matches = snap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((t) => raffleOf(t).id === currentRaffleId);
+  } catch (err) {
+    console.error(err);
+    if (token === searchToken) {
+      winnerResult.innerHTML = `<p class="winner-empty">No se pudo buscar. Intenta de nuevo.</p>`;
+    }
+    return;
+  }
+
+  if (token !== searchToken) return; // hubo una búsqueda más reciente
+
+  if (matches.length === 0) {
+    winnerResult.innerHTML = `<p class="winner-empty">El número <strong>${escapeHtml(num)}</strong> no fue vendido a nadie en la rifa «${escapeHtml(raffle.name)}».</p>`;
+    return;
+  }
+
+  let html = "";
+  if (matches.length > 1) {
+    html += `<p class="winner-warning">⚠️ El número ${escapeHtml(num)} aparece en ${matches.length} compras. No debería ocurrir: revisa cuál es la válida antes de anunciar al ganador.</p>`;
+  }
+  html += matches.map((m) => winnerCardHtml(num, m, raffle)).join("");
+  winnerResult.innerHTML = html;
+}
+
+winnerSearchBtn?.addEventListener("click", searchWinner);
+winnerNumberInput?.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
     searchWinner();
