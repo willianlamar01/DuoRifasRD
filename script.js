@@ -4,7 +4,7 @@
 import { db } from "./firebase-config.js";
 import {
   doc, runTransaction, collection, addDoc, getDocs, query, where,
-  serverTimestamp, onSnapshot, setDoc, arrayUnion
+  serverTimestamp, getDoc, setDoc, arrayUnion
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { RAFFLES, raffleOf } from "./raffles-config.js";
 
@@ -134,13 +134,36 @@ function updateProgress(r, n) {
   $(`rc-draw-${r.id}`).hidden = pct < 80;
 }
 
-// Escucha en vivo el progreso y los bendecidos de una rifa
-function listen(r) {
-  onSnapshot(rdoc(r, "blessed"), (s) => {
-    claimed[r.id] = new Set(s.exists() ? s.data().claimed || [] : []);
-  }, console.error);
-  onSnapshot(rdoc(r, "stats"), (s) =>
-    updateProgress(r, s.exists() ? s.data().verifiedCount || 0 : 0), console.error);
+// Lee UNA VEZ el progreso y los bendecidos de una rifa (2 lecturas).
+// Antes se escuchaban en vivo (onSnapshot): cada compra o verificación
+// cobraba 1 lectura por cada visitante con la página abierta, y eso
+// agotaba las 50,000 lecturas gratis del día.
+// Además se guarda 2 minutos en el navegador: si el visitante recarga
+// o vuelve a la página en ese rato, no se gasta ninguna lectura.
+const STATE_CACHE_MS = 2 * 60 * 1000;
+const stateKey = (r) => `duorifa_state_${r.id}`;
+
+function applyState(r, d) {
+  claimed[r.id] = new Set([...(manuales[r.id] || []), ...(d.claimed || [])]);
+  renderBlessed(r);
+  updateProgress(r, d.verified || 0);
+}
+
+async function loadRaffleState(r) {
+  try {
+    const c = JSON.parse(sessionStorage.getItem(stateKey(r)) || "null");
+    if (c && Date.now() - c.t < STATE_CACHE_MS) { applyState(r, c); return; }
+  } catch { /* sin almacenamiento: se lee de Firebase */ }
+  try {
+    const [b, s] = await Promise.all([getDoc(rdoc(r, "blessed")), getDoc(rdoc(r, "stats"))]);
+    const d = {
+      t: Date.now(),
+      claimed: b.exists() ? b.data().claimed || [] : [],
+      verified: s.exists() ? s.data().verifiedCount || 0 : 0
+    };
+    try { sessionStorage.setItem(stateKey(r), JSON.stringify(d)); } catch { /* ignorar */ }
+    applyState(r, d);
+  } catch (err) { console.error("No se pudo leer el estado de la rifa:", err); }
 }
 
 // Marca como "ya salidos" los bendecidos que tocaron en una compra
@@ -148,7 +171,11 @@ async function claimBlessedNumbers(nums, r) {
   const won = nums.filter((n) => r.blessed.includes(n));
   if (!won.length) return;
   try { await setDoc(rdoc(r, "blessed"), { claimed: arrayUnion(...won) }, { merge: true }); }
-  catch (err) { console.error("No se pudieron marcar los números bendecidos:", err); }
+  catch (err) { console.error("No se pudieron marcar los números bendecidos:", err); return; }
+  // Se tachan en pantalla sin volver a leer Firebase
+  won.forEach((n) => claimed[r.id].add(n));
+  renderBlessed(r);
+  try { sessionStorage.removeItem(stateKey(r)); } catch { /* ignorar */ }
 }
 
 // =====================================================================
@@ -417,7 +444,7 @@ mainNav.querySelectorAll("a").forEach((a) => a.addEventListener("click", () => {
 // INICIO
 // =====================================================================
 renderCards();
-Object.values(RAFFLES).forEach((r) => { renderBlessed(r); listen(r); });
+Object.values(RAFFLES).forEach((r) => { renderBlessed(r); loadRaffleState(r); });
 setQuantity(0);
 
 // =====================================================================
@@ -454,13 +481,3 @@ setQuantity(0);
   lb.addEventListener("click", (e) => { if (e.target === lb) close(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !lb.hidden) close(); });
 })();
-
-
-// Lee en vivo los bendecidos de los Kia que ya salieron
-export function escucharBendecidosKia(db, callback) {
-  return onSnapshot(
-    collection(db, "numerosbendeficosrifaki5"),
-    (snap) => callback(snap.docs.map((d) => d.data().number)),
-    (err) => console.error("No se pudo leer los bendecidos:", err)
-  );
-}
