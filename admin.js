@@ -178,10 +178,91 @@ onAuthStateChanged(auth, (user) => {
 // =====================================================================
 function watchStats() {
   if (unsubStats) unsubStats();
-  unsubStats = onSnapshot(rdoc(RAFFLES[currentRaffleId], "stats"), (s) => {
+  const raffleId = currentRaffleId;
+  unsubStats = onSnapshot(rdoc(RAFFLES[raffleId], "stats"), (s) => {
     const n = s.exists() ? s.data().verifiedCount || 0 : 0;
     statTickets.textContent = n.toLocaleString("es-DO");
+    // soldCount = cuántos números ha repartido el sistema (sirve para detectar compras falsas)
+    soldCountByRaffle[raffleId] = s.exists() ? s.data().soldCount || 0 : 0;
+    if (tickets.length) renderTickets();
   }, console.error);
+}
+
+// =====================================================================
+// DETECCIÓN DE COMPRAS SOSPECHOSAS (solo en compras PENDIENTES)
+// El sistema reparte los números en una secuencia fija (raffles-config.js → lcg).
+// Una compra legítima recibe números SEGUIDOS de esa secuencia (al final de la
+// lista) y, si hubo compras eliminadas, algunos números reciclados al principio.
+// Se marca como sospechosa si:
+//  1) trae números que el sistema todavía no ha repartido, o
+//  2) trae un número bendecido que no está en su tramo de números seguidos, o
+//  3) trae un número bendecido que también aparece en otra compra.
+// No es infalible, pero detecta los intentos comunes de elegir números a mano.
+// =====================================================================
+const soldCountByRaffle = {};
+const dupCheck = {};   // ticketId -> { done, dupes: [números repetidos en otras compras] }
+
+function modInverse(a, m) {
+  let [r0, r1, s0, s1] = [a % m, m, 1, 0];
+  while (r1) { const q = Math.floor(r0 / r1); [r0, r1] = [r1, r0 - q * r1]; [s0, s1] = [s1, s0 - q * s1]; }
+  return ((s0 % m) + m) % m;
+}
+const invCache = {};
+function indexOfNumber(n, r) {
+  const m = r.total, [a, b] = r.lcg;
+  if (invCache[r.id] === undefined) invCache[r.id] = modInverse(a, m);
+  return (((Number(n) - b) % m + m) % m) * invCache[r.id] % m;
+}
+
+function analyzeTicket(t) {
+  if (t.status !== STATUS_PENDING) return [];
+  const r = raffleOf(t);
+  const nums = Array.isArray(t.ticketNumbers) ? t.ticketNumbers : [];
+  const issues = [];
+
+  if (!nums.every(isValidTicketNumber)) issues.push("trae números con formato inválido");
+  if (new Set(nums).size !== nums.length) issues.push("trae números repetidos");
+  if (issues.length) return issues;
+
+  const idx = nums.map((n) => indexOfNumber(n, r));
+
+  // 1) Números que el sistema aún no ha repartido
+  const sold = soldCountByRaffle[r.id];
+  if (sold !== undefined) {
+    const notIssued = nums.filter((n, i) => idx[i] >= sold);
+    if (notIssued.length) issues.push(`trae ${notIssued.length} número(s) que el sistema todavía no ha repartido (ej. ${notIssued.slice(0, 3).join(", ")})`);
+  }
+
+  // 2) Tramo de números seguidos al final de la lista
+  let start = idx.length - 1;
+  while (start > 0 && idx[start - 1] === idx[start] - 1) start--;
+  const blessedOutside = nums.filter((n, i) => i < start && r.blessed.includes(n));
+  if (blessedOutside.length) issues.push(`el bendecido ${blessedOutside.join(", ")} no está en su tramo de números asignados`);
+
+  // 3) Bendecido repetido en otra compra
+  const dc = dupCheck[t.id];
+  if (dc?.dupes?.length) issues.push(`el bendecido ${dc.dupes.join(", ")} también aparece en otra compra`);
+
+  return issues;
+}
+
+// Para compras pendientes con bendecidos: revisa si ese bendecido está en otra
+// compra (1 consulta pequeña por bendecido; se hace una sola vez por compra).
+function checkBlessedDuplicates(list) {
+  list.forEach((t) => {
+    if (t.status !== STATUS_PENDING || dupCheck[t.id]) return;
+    const r = raffleOf(t);
+    const blessed = (t.ticketNumbers || []).filter((n) => r.blessed.includes(n));
+    if (!blessed.length) { dupCheck[t.id] = { done: true, dupes: [] }; return; }
+    dupCheck[t.id] = { done: false, dupes: [] };
+    Promise.all(blessed.map((n) =>
+      getDocs(query(collection(db, "tickets"), where("ticketNumbers", "array-contains", n)))
+        .then((snap) => snap.docs.some((d) => d.id !== t.id && raffleOf(d.data()).id === r.id) ? n : null)
+    )).then((res) => {
+      dupCheck[t.id] = { done: true, dupes: res.filter(Boolean) };
+      if (dupCheck[t.id].dupes.length) renderTickets();
+    }).catch((err) => { console.error(err); dupCheck[t.id] = { done: true, dupes: [] }; });
+  });
 }
 
 async function countTickets(status, raffleId) {
@@ -268,6 +349,7 @@ function renderTickets() {
     return;
   }
 
+  checkBlessedDuplicates(list);
   ticketsList.innerHTML = "";
   list.forEach((t) => {
     const isVerified = t.status === STATUS_VERIFIED;
@@ -277,12 +359,20 @@ function renderTickets() {
     const numbersText = (Array.isArray(t.ticketNumbers) ? t.ticketNumbers : []).join(", ");
     const dateText = formatDate(t.createdAt);
     const safeId = escapeHtml(t.id);
+    const issues = analyzeTicket(t);
+    if (issues.length) card.style.cssText = "border:2px solid #E2543A;background:rgba(226,84,58,0.08);";
+    const warningHtml = issues.length
+      ? `<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(226,84,58,0.18);color:#FF9B85;font-size:0.85rem;font-weight:600;">
+           ⚠️ COMPRA SOSPECHOSA — no la verifiques sin revisar:<br>${issues.map((i) => "• " + escapeHtml(i)).join("<br>")}
+         </div>`
+      : "";
 
     card.innerHTML = `
       <div class="ticket-info">
         <div class="ticket-name">${escapeHtml(t.fullName || "Sin nombre")} · ${escapeHtml(t.phone || "")}</div>
         <div class="ticket-meta">${escapeHtml(t.quantity || 0)} boletos · ${formatMoney(Number(t.total) || 0)} · ${escapeHtml(t.paymentMethod || "")} ${dateText ? "· " + escapeHtml(dateText) : ""}</div>
         <div class="ticket-numbers">${escapeHtml(numbersText)}</div>
+        ${warningHtml}
       </div>
       <div class="ticket-actions">
         <span class="ticket-status ${isVerified ? "verificado" : "pendiente"}">${isVerified ? "Verificado" : "Pendiente"}</span>
@@ -342,6 +432,16 @@ ticketsList?.addEventListener("click", (e) => {
 // =====================================================================
 async function handleStatusChange(ticketId, action, btn) {
   const newStatus = action === "verify" ? STATUS_VERIFIED : STATUS_PENDING;
+
+  // Doble confirmación si la compra es sospechosa
+  if (newStatus === STATUS_VERIFIED) {
+    const t = tickets.find((x) => x.id === ticketId);
+    const issues = t ? analyzeTicket(t) : [];
+    if (issues.length && !confirm(
+      "⚠️ ESTA COMPRA ES SOSPECHOSA:\n\n" + issues.map((i) => "• " + i).join("\n") +
+      "\n\nPuede que los números se hayan elegido a mano para ganar un premio.\n¿Verificarla de todas formas?"
+    )) return;
+  }
   if (btn) btn.disabled = true;
 
   try {

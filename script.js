@@ -47,7 +47,7 @@ let lastTicketNumbers = [], lastPurchaseInfo = null;
 
 //numeros que salieron bendecidos de la rifa kia (para que no se puedan volver a asignar) new Set(['00120', '00121', '...' ])
 // Lista negra manual: números que ya salieron. Para tachar uno, agrégalo aquí.
-const manuales = { kia: [], iphone: [] };
+const manuales = { kia: ["00120", "21305"], iphone: [] };
 const claimed  = { kia: new Set(manuales.kia), iphone: new Set(manuales.iphone) };  // raffleId -> Set de bendecidos ya asignados
 
 // Copia texto al portapapeles. Si el navegador no tiene la API moderna
