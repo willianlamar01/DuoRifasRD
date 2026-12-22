@@ -42,7 +42,8 @@ const ticketChipHtml = (n, r) => r.blessed.includes(n)
 
 // Estado de la compra en curso
 let R = RAFFLES.kia;            // rifa que el cliente está comprando
-let selectedQty = 0, selectedMethod = null, proofFile = null;
+let selectedQty = 0, selectedMethod = null;
+let proofReady = null;          // promesa con la foto ya reducida (se prepara al elegirla)
 let lastTicketNumbers = [], lastPurchaseInfo = null;
 
 //numeros que salieron bendecidos de la rifa kia (para que no se puedan volver a asignar) new Set(['00120', '00121', '...' ])
@@ -69,21 +70,49 @@ function copyText(text) {
   });
 }
 
-// Reduce la foto del comprobante para guardarla en Firestore (base64)
-function compressImageToBase64(file, maxWidth = 900, quality = 0.6) {
-  return new Promise((resolve, reject) => {
-    const img = new Image(), reader = new FileReader();
-    reader.onload = (e) => { img.src = e.target.result; };
-    reader.onerror = reject;
-    img.onload = () => {
-      const s = Math.min(1, maxWidth / img.width), c = document.createElement("canvas");
-      c.width = img.width * s; c.height = img.height * s;
-      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-      resolve(c.toDataURL("image/jpeg", quality));
-    };
-    img.onerror = reject;
-    reader.readAsDataURL(file);
-  });
+// ------------------- FOTO DEL COMPROBANTE -------------------
+const MAX_PROOF_CHARS = 900000;  // Firestore acepta hasta 1 MiB por documento
+const PROOF_HELP = "Toma una captura de pantalla del comprobante y sube esa captura.";
+
+// Abre la imagen. Usa createObjectURL (gasta menos memoria que leer el
+// archivo como texto) y, si falla, prueba con createImageBitmap.
+async function openImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    return await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("formato no compatible"));
+      img.src = url;
+    });
+  } catch (err) {
+    if (window.createImageBitmap) return await createImageBitmap(file);
+    throw err;
+  } finally { URL.revokeObjectURL(url); }
+}
+
+// Reduce la foto para guardarla en Firestore (base64). Si queda muy pesada,
+// baja tamaño y calidad hasta que quepa, en vez de rechazarla.
+async function compressImageToBase64(file) {
+  if (file.type === "application/pdf" || /\.pdf$/i.test(file.name))
+    throw new Error("El comprobante está en PDF y aquí solo se aceptan imágenes. " + PROOF_HELP);
+  let img;
+  try { img = await openImage(file); }
+  catch (err) {
+    console.error("No se pudo abrir el comprobante:", file.name, file.type, file.size, err);
+    throw new Error("Tu teléfono no pudo abrir esa foto. " + PROOF_HELP);
+  }
+  for (const [maxW, maxH, quality] of [[900, 4000, 0.6], [800, 3000, 0.5], [640, 2400, 0.4]]) {
+    const s = Math.min(1, maxW / img.width, maxH / img.height), c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(img.width * s)); c.height = Math.max(1, Math.round(img.height * s));
+    const ctx = c.getContext("2d");
+    if (!ctx) break;
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);  // fondo blanco si es PNG transparente
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    const out = c.toDataURL("image/jpeg", quality);
+    if (out.startsWith("data:image/jpeg") && out.length <= MAX_PROOF_CHARS) return out;
+  }
+  throw new Error("No se pudo procesar esa foto. " + PROOF_HELP);
 }
 
 // =====================================================================
@@ -265,8 +294,7 @@ qtyCustom.addEventListener("blur", () => {
 });
 
 function resetPurchase() {
-  $("purchaseForm").reset(); $("proofPreview").hidden = true; proofFile = null;
-  $("proofFileName").textContent = "Ningún archivo seleccionado";
+  $("purchaseForm").reset(); clearProof();
   selectedMethod = null;
   document.querySelectorAll(".pm-btn").forEach((b) => b.classList.remove("active"));
   $("paymentDetails").hidden = true; qtyCustom.value = "";
@@ -325,14 +353,28 @@ function renderPaymentDetails(method) {
 }
 const paymentMethodLabel = (m) => PAYMENT_INFO[m]?.bank || m;
 
-// Foto del comprobante + vista previa
-$("proofFile").addEventListener("change", (e) => {
+// Foto del comprobante + vista previa. La foto se procesa al elegirla: si no
+// sirve, el cliente lo sabe al momento y no después de darle a comprar.
+function clearProof(error = "") {
+  proofReady = null; $("proofFile").value = "";
+  $("proofPreview").hidden = true; $("proofPreview").removeAttribute("src");
+  $("proofFileName").textContent = "Ningún archivo seleccionado";
+  $("proofFileError").textContent = error; $("proofFileError").hidden = !error;
+}
+$("proofFile").addEventListener("change", async (e) => {
   const f = e.target.files[0];
-  if (!f) { $("proofFileName").textContent = "Ningún archivo seleccionado"; return; }
-  proofFile = f; $("proofFileName").textContent = f.name;
-  const rd = new FileReader();
-  rd.onload = (ev) => { $("proofPreview").src = ev.target.result; $("proofPreview").hidden = false; };
-  rd.readAsDataURL(f);
+  if (!f) return clearProof();
+  $("proofFileError").hidden = true; $("proofPreview").hidden = true;
+  $("proofFileName").textContent = "Preparando la foto...";
+  const mine = proofReady = compressImageToBase64(f);
+  try {
+    const b64 = await mine;
+    if (proofReady !== mine) return;   // eligió otra foto mientras tanto
+    $("proofPreview").src = b64; $("proofPreview").hidden = false;
+    $("proofFileName").textContent = f.name;
+  } catch (err) {
+    if (proofReady === mine) clearProof(err.message);
+  }
 });
 
 // =====================================================================
@@ -347,15 +389,14 @@ $("purchaseForm").addEventListener("submit", async (e) => {
   if (!fullName) return alert("Escribe tu nombre completo.");
   if (phone.length < 10) return alert("Escribe un número de teléfono válido.");
   if (!selectedMethod) return alert("Elige un método de pago.");
-  if (!proofFile) return alert("Sube la foto de tu comprobante de pago.");
+  if (!proofReady) return alert("Sube la foto de tu comprobante de pago.");
   if (selectedQty < R.min || selectedQty > R.max)
     return alert(`La cantidad de boletos debe estar entre ${R.min} y ${R.max.toLocaleString("es-DO")}.`);
 
   submitBtn.disabled = true; submitBtn.textContent = "Procesando...";
   const r = R; let ticketNumbers = null;   // r fija la rifa aunque el modal cambie
   try {
-    const proofBase64 = await compressImageToBase64(proofFile);
-    if (proofBase64.length > 900000) throw new Error("La imagen del comprobante es muy grande. Intenta con una foto más pequeña o una captura de pantalla.");
+    const proofBase64 = await proofReady;
     ticketNumbers = await reserveTicketNumbers(selectedQty, r);
     const total = selectedQty * r.price;
     await addDoc(collection(db, "tickets"), {
