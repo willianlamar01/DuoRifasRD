@@ -15,7 +15,6 @@ const PAYMENT_INFO = {
   banreservas: { bank: "BanReservas",   accountLabel: "Cuenta de ahorros", account: "9607997324",  name: "Ángel Daniel Lagares", cedula: "402-0925011-3" },
   bhd:         { bank: "Banco BHD",     accountLabel: "Cuenta de ahorros", account: "38406780016", name: "Ángel Daniel Lagares", cedula: "402-0925011-3" },
   qik:         { bank: "Qik",           accountLabel: "Cuenta de ahorros", account: "1013257082",  name: "Ángel Daniel Lagares", cedula: "402-0925011-3" },
-  paypal:      { bank: "PayPal",        accountLabel: "Usuario", account: "@AngelLagares592", name: null, cedula: null },
   efectivo:    { bank: "Pago en efectivo", note: "Coordina la entrega con: Ángel Daniel Lagares" }
 };
 
